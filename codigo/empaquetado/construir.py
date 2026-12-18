@@ -1,0 +1,149 @@
+"""Construye el programa de escritorio y su instalador. Desde codigo/:
+
+    python empaquetado/construir.py [--sin-datos-cimus]
+
+Deja en empaquetado/salida/ (no se versiona):
+  PathwayPulse/               el programa, en una carpeta que también funciona sin instalar
+  Instalar PathwayPulse.exe   el instalador: un único fichero para repartir
+
+Pasos: interfaz (npm run build) → lanzador con PyInstaller → código y datos al lado → desinstalador → app.zip →
+instalador. Necesita Node.js y, en el mismo Python que tiene requirements.txt, `pip install pyinstaller`.
+
+No lleva cachés de datos (artículos, abstracts, GO...): los ficheros de GO los descarga el instalador
+(lanzador.py --preparar-datos) y los artículos, la primera ejecución de cada ruta (specs/caducidad-caches.md). Solo lleva el registro de respuestas del LLM de codigo/data, para
+no volver a pagar las preguntas ya respondidas; nunca codigo/.env, y se para si encuentra algo con forma de clave en lo que va a
+empaquetar. Va codigo/estudio.json (#51), pero no los Excels de rutas: en el programa se suben los de cada persona, y
+los de CIMUS están en el repositorio (codigo/datos_entrada/) solo para conocer el formato. La tabla de log2FC es la de
+estudio.json.
+La tabla de log2FC de CIMUS no es pública: con --sin-datos-cimus no la lleva (y la interfaz no da el NPS pesado por
+log2FC).
+"""
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+from comun import EXE_APP, NOMBRE, VERSION
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # codigo/, para leer el estudio
+from estudio import FICHERO_ESTUDIO, leer_estudio  # noqa: E402
+
+AQUI = Path(__file__).resolve().parent
+CODIGO = AQUI.parent
+SALIDA = AQUI / "salida"
+TEMPORAL = SALIDA / "build"
+APP = SALIDA / NOMBRE
+INSTALADOR = f"Instalar {NOMBRE}"
+
+# Lo que necesitan las fases para ejecutar una ruta (el resto de codigo/ son pruebas, evaluación o salidas)
+CODIGO_FUENTE = ["fase1_ingesta", "fase2_inferencia", "fase3_scoring"]
+# Solo el registro de respuestas del LLM: las cachés de datos se descargan actualizadas en la primera ejecución
+DATOS = ["respuestas_llm.jsonl"]
+# La tabla de log2FC del estudio, relativa a codigo/ (la misma ruta dentro del programa)
+_ESTUDIO = leer_estudio(FICHERO_ESTUDIO)
+LOG2FC = _ESTUDIO.log2fc.relative_to(CODIGO) if _ESTUDIO.log2fc else None
+# Claves de Gemini, Groq y Cerebras: nunca entran en el programa
+PATRON_CLAVE = re.compile(rb"AIza[0-9A-Za-z_-]{35}|gsk_[0-9A-Za-z]{40,}|csk-[0-9A-Za-z]{20,}|AQ\.[0-9A-Za-z_-]{30,}")
+
+
+def paso(texto):
+    print(f"\n=== {texto}", flush=True)
+
+
+def ejecutar(orden, **kw):
+    print("  $", " ".join(str(o) for o in orden), flush=True)
+    subprocess.run([str(o) for o in orden], check=True, **kw)
+
+
+def pyinstaller(script, nombre, *opciones):
+    ejecutar([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--windowed", "--log-level", "WARN",
+              "--name", nombre, "--icon", AQUI / "icono.ico",
+              *[a for png in sorted(AQUI.glob("icono_*.png")) for a in ("--add-data", f"{png};.")],
+              "--add-data", f"{AQUI / 'icono.ico'};.",
+              "--distpath", TEMPORAL / "dist", "--workpath", TEMPORAL / "work", "--specpath", TEMPORAL,
+              "--exclude-module", "PIL", "--exclude-module", "pytest", "--exclude-module", "PyInstaller",
+              *opciones, AQUI / script], cwd=AQUI)
+
+
+def copiar_codigo(destino: Path, con_log2fc: bool):
+    for carpeta in CODIGO_FUENTE:
+        for f in (CODIGO / carpeta).rglob("*"):
+            if f.is_file() and "__pycache__" not in f.parts and f.suffix not in (".xlsx", ".pyc"):
+                (destino / f.relative_to(CODIGO)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, destino / f.relative_to(CODIGO))
+    puente = destino / "fase4_frontend"
+    puente.mkdir(parents=True)
+    shutil.copy2(CODIGO / "fase4_frontend" / "api_puente.py", puente)
+    shutil.copytree(CODIGO / "fase4_frontend" / "dist", puente / "dist")
+    for nombre in ("estudio.py", "estudio.json"):
+        shutil.copy2(CODIGO / nombre, destino / nombre)
+    if con_log2fc and LOG2FC and (CODIGO / LOG2FC).exists():
+        (destino / LOG2FC).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(CODIGO / LOG2FC, destino / LOG2FC)
+    copiar_datos(CODIGO / "data", destino / "data")
+
+
+def copiar_datos(origen: Path, destino: Path):
+    """Solo el registro del LLM; el resto de codigo/data lo crea el programa cuando hace falta."""
+    destino.mkdir(parents=True)
+    for nombre in DATOS:
+        if (origen / nombre).exists():
+            shutil.copy2(origen / nombre, destino)
+        else:
+            print(f"  (sin data/{nombre}: el programa lo creará cuando haga falta)")
+
+
+def sin_claves(carpeta: Path):
+    for f in carpeta.rglob("*"):
+        if f.is_file() and f.name == ".env":
+            sys.exit(f"PARADO: {f} no puede ir en el programa")
+        if f.is_file() and f.suffix in (".py", ".json", ".jsonl", ".txt", ".js", ".html", ".tsv", ".md"):
+            if PATRON_CLAVE.search(f.read_bytes()):
+                sys.exit(f"PARADO: {f} tiene algo con forma de clave de API; no se empaqueta")
+
+
+def main():
+    con_log2fc = "--sin-datos-cimus" not in sys.argv[1:]
+    web = CODIGO / "fase4_frontend"
+    paso("1/6 Interfaz (npm run build)")
+    if not (web / "node_modules").exists():
+        ejecutar(["npm.cmd", "ci"], cwd=web)
+    ejecutar(["npm.cmd", "run", "build"], cwd=web)
+
+    paso("2/6 Programa (PyInstaller)")
+    shutil.rmtree(SALIDA, ignore_errors=True)
+    pyinstaller("lanzador.py", NOMBRE)
+    shutil.move(TEMPORAL / "dist" / NOMBRE, APP)
+
+    paso("3/6 Código de las fases, interfaz y datos")
+    copiar_codigo(APP / "codigo", con_log2fc)
+    sin_claves(APP)
+
+    paso("4/6 Desinstalador")
+    pyinstaller("instalador.py", "Desinstalar", "--onefile")
+    shutil.move(TEMPORAL / "dist" / "Desinstalar.exe", APP / "Desinstalar.exe")
+
+    paso("5/6 Paquete (app.zip)")
+    paquete = TEMPORAL / "app.zip"
+    with zipfile.ZipFile(paquete, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for f in sorted(APP.rglob("*")):
+            if f.is_file():
+                z.write(f, f.relative_to(APP).as_posix())
+    print(f"  {paquete.stat().st_size / 1e6:.0f} MB comprimido")
+
+    paso("6/6 Instalador")
+    pyinstaller("instalador.py", INSTALADOR, "--onefile", "--add-data", f"{paquete};.")
+    shutil.move(TEMPORAL / "dist" / f"{INSTALADOR}.exe", SALIDA / f"{INSTALADOR}.exe")
+    shutil.rmtree(TEMPORAL, ignore_errors=True)
+
+    tam = sum(f.stat().st_size for f in APP.rglob("*") if f.is_file()) / 1e6
+    print(f"\nListo · versión {VERSION}" + ("" if con_log2fc else " · sin la tabla de log2FC de CIMUS"))
+    print(f"  Programa:    {APP / EXE_APP}  ({tam:.0f} MB en total)")
+    print(f"  Instalador:  {SALIDA / (INSTALADOR + '.exe')}  "
+          f"({(SALIDA / (INSTALADOR + '.exe')).stat().st_size / 1e6:.0f} MB)")
+
+
+if __name__ == "__main__":
+    main()
